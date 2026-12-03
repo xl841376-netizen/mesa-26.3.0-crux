@@ -116,6 +116,7 @@ jobs:
         run: |
           # 0001: freedreno BO quarantine (crux)
           # 0002: a640 errata128 WFI workaround (crux)
+          patch -p1 --forward < ../patches/0000-freedreno-quarantine-fields.patch
           patch -p1 --forward < ../patches/0001-freedreno-bo-quarantine.patch
           patch -p1 --forward < ../patches/0002-a640-errata128-wfi.patch
 

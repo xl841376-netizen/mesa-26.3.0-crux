@@ -1,0 +1,13 @@
+--- a/src/freedreno/drm/freedreno_drmif.h
++++ b/src/freedreno/drm/freedreno_drmif.h
+@@ -232,6 +232,10 @@
+    struct list_head node; /* bucket-list entry */
+    time_t free_time;      /* time when added to bucket-list */
+ 
++   /* crux: quarantine list entry, kept separate from the cache bucket node */
++   struct list_head q_node;
++   time_t q_time;
++
+    unsigned short nr_fences, max_fences;
+    struct fd_fence **fences;
+ 
