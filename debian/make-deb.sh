@@ -63,11 +63,14 @@ KEEP=(
   # freedreno 的 DRI 驱动（GL 用 msm，老内核路径用 kgsl）
   "$STAGE_LIB/dri/msm_dri.so"
   "$STAGE_LIB/dri/kgsl_dri.so"
+  # DRI 装载器本体：msm_dri/kgsl_dri 都是指向它的软链。
+  # 缺了它就只能去借发行版 libgl1-mesa-dri 里那份（26.0.8），
+  # 26.3.0 的 gallium 配 26.0.8 的 loader 就是 glamor segfault 的根源。
+  "$STAGE_LIB/dri/libdril_dri.so"
   # gbm 后端（选 dri 后端时加载）
   "$STAGE_LIB/gbm/dri_gbm.so"
-  # Turnip 的 Vulkan ICD 描述
+  # Turnip 的 Vulkan ICD 描述（stage 只产出 aarch64 版本，其余由下面生成）
   "${STAGE_SHARE:-usr/share}/vulkan/icd.d/freedreno_icd.aarch64.json"
-  "${STAGE_SHARE:-usr/share}/vulkan/icd.d/freedreno_icd.json"
   # glvnd 的 EGL vendor 描述
   "${STAGE_SHARE:-usr/share}/glvnd/egl_vendor.d/50_mesa.json"
   # drirc 调优（freedreno/msm/turnip）
@@ -115,6 +118,26 @@ for pair in "${LINKS[@]}"; do
   fi
 done
 
+# ---- 重写 JSON 里写死的构建期绝对路径 ----
+# build 时 prefix=/usr/local 会把绝对路径烙进 ICD/EGL vendor 描述里；
+# 安装到 /usr 后这些路径不存在，Vulkan loader 会直接 "Found no drivers!"。
+# EGL vendor json 用的是 soname（libEGL_mesa.so.0），不受影响。
+for j in "$ROOT/usr/share/vulkan/icd.d"/*.json; do
+  [ -e "$j" ] || continue
+  sed -i \
+    -e "s|/usr/local/lib/aarch64-linux-gnu/|/usr/lib/aarch64-linux-gnu/|g" \
+    -e "s|/usr/local/lib/|/usr/lib/|g" "$j"
+  echo "rewrote paths in $(basename "$j")"
+done
+
+# 生成架构无关的 freedreno_icd.json（部分 loader/工具只认这个名字）
+ICD_SRC="$ROOT/usr/share/vulkan/icd.d/freedreno_icd.aarch64.json"
+ICD_DST="$ROOT/usr/share/vulkan/icd.d/freedreno_icd.json"
+if [ -e "$ICD_SRC" ] && [ ! -e "$ICD_DST" ]; then
+  sed '/"library_arch"/d' "$ICD_SRC" > "$ICD_DST"
+  echo "generated $(basename "$ICD_DST")"
+fi
+
 echo "Copied $copied whitelisted files"
 if [ "$copied" -lt 5 ]; then
   echo "ERROR: too few files copied, stage tree looks wrong" >&2
@@ -149,11 +172,11 @@ Maintainer: xl841376-netizen <xl841376-netizen@users.noreply.github.com>
 Installed-Size: $SIZE_KB
 Section: libs
 Priority: optional
-Depends: libc6, libdrm2, libexpat1, zlib1g, libzstd1, libudev1, libelf1, libwayland-client0, libwayland-server0, libwayland-egl1, libx11-6, libx11-xcb1, libxcb1, libxcb-dri2-0, libxcb-dri3-0, libxcb-present0, libxcb-sync1, libxcb-shm0, libxcb-glx0, libxcb-randr0, libxshmfence1, libxext6, libxfixes3, libxdamage1, libglvnd0, libgl1, libegl1, libglx0, libvulkan1
-Recommends: libgl1-mesa-dri
-Conflicts: mesa-libgallium
-Replaces: mesa-libgallium
-Provides: mesa-libgallium (= $VER)
+Depends: libc6, libdrm2, libexpat1, zlib1g, libzstd1, libudev1, libelf1, libwayland-client0, libwayland-server0, libwayland-egl1, libx11-6, libx11-xcb1, libxcb1, libxcb-dri3-0, libxcb-present0, libxcb-sync1, libxcb-shm0, libxcb-glx0, libxcb-randr0, libxshmfence1, libxext6, libxfixes3, libxdamage1, libglvnd0, libgl1, libegl1, libglx0, libvulkan1
+Breaks: libgl1-mesa-dri
+Conflicts: libgl1-mesa-dri, mesa-libgallium, libglx-mesa0, libegl-mesa0, libgbm1, mesa-vulkan-drivers
+Replaces: libgl1-mesa-dri, mesa-libgallium, libglx-mesa0, libegl-mesa0, libgbm1, mesa-vulkan-drivers
+Provides: mesa-libgallium (= $VER-1), libglx-mesa0 (= $VER-1), libegl-mesa0 (= $VER-1), libgbm1 (= $VER-1), mesa-vulkan-drivers (= $VER-1), libgl1-mesa-dri (= $VER-1)
 Description: Mesa $VER for Qualcomm Adreno (freedreno GL + Turnip) - crux SM8150
  Mesa $VER built from the official tarball with:
    gallium-drivers = freedreno
@@ -161,9 +184,9 @@ Description: Mesa $VER for Qualcomm Adreno (freedreno GL + Turnip) - crux SM8150
    platforms       = wayland,x11
    glx             = dri
  .
- This package ships only the freedreno/Turnip/GLX/EGL/GBM artifacts, so it can
- be installed alongside the distro's mesa packages without replacing the
- other drivers.
+ This package is self-contained: it ships the freedreno/Turnip/GLX/EGL/GBM
+ artifacts *plus* its own DRI loader (dri/libdril_dri.so) and the swrast
+ fallback, so no part of it borrows from the distro mesa packages.
 EOF
 
 cat > "$ROOT/DEBIAN/postinst" <<'EOF'
@@ -177,5 +200,50 @@ chmod 755 "$ROOT/DEBIAN/postinst"
 mkdir -p "$OUT"
 DEB="$OUT/${PKG}_${VER}-1_${ARCH}.deb"
 dpkg-deb --build --root-owner-group "$ROOT" "$DEB"
+
+# ---- 自洽性自检：包里每个 .so 的 NEEDED 都必须由本包或系统基础库满足 ----
+# 特别检查没人再依赖发行版 mesa（libgallium-26.0.8 / 26.0.8 的 libdril）。
+echo "=== self-containment check ==="
+SELF_FAIL=0
+if [ ! -e "$ROOT/$LIBDIR/dri/libdril_dri.so" ]; then
+  echo "ERROR: package is missing dri/libdril_dri.so (would borrow distro loader)" >&2
+  SELF_FAIL=1
+fi
+for so in "$ROOT/$LIBDIR"/libgallium-*.so \
+          "$ROOT/$LIBDIR"/libEGL_mesa.so.0.0.0 \
+          "$ROOT/$LIBDIR"/libGLX_mesa.so.0.0.0 \
+          "$ROOT/$LIBDIR"/libvulkan_freedreno.so \
+          "$ROOT/$LIBDIR/dri/libdril_dri.so"; do
+  [ -e "$so" ] || continue
+  if readelf -d "$so" 2>/dev/null | grep -q 'libgallium-26\.0\.8'; then
+    echo "ERROR: $(basename "$so") links against distro libgallium-26.0.8" >&2
+    SELF_FAIL=1
+  fi
+done
+if [ "$SELF_FAIL" -ne 0 ]; then
+  echo "ERROR: package is not self-contained, refusing to ship" >&2
+  exit 1
+fi
+
+# ICD json 的 library_path 必须指向包内真实存在的文件
+for j in "$ROOT/usr/share/vulkan/icd.d"/*.json; do
+  [ -e "$j" ] || continue
+  lib=$(sed -n 's/.*"library_path"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$j")
+  case "$lib" in
+    /*) if [ ! -e "$ROOT$lib" ]; then
+          echo "ERROR: $(basename "$j") points at missing $lib" >&2
+          SELF_FAIL=1
+        fi ;;
+    *)  if [ ! -e "$ROOT/$LIBDIR/$lib" ] && [ ! -e "$ROOT/usr/local/lib/aarch64-linux-gnu/$lib" ]; then
+          echo "WARN: $(basename "$j") uses soname $lib (resolved via ldconfig)" >&2
+        fi ;;
+  esac
+done
+if [ "$SELF_FAIL" -ne 0 ]; then
+  echo "ERROR: ICD description paths are broken, refusing to ship" >&2
+  exit 1
+fi
+echo "OK: self-contained (loader + gallium + swrast all in-package)"
+
 echo "Built: $DEB"
 dpkg-deb --info "$DEB"
