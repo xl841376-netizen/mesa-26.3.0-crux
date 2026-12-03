@@ -111,6 +111,14 @@ jobs:
           tar -xf /tmp/mesa.tar.xz -C "$GITHUB_WORKSPACE"
           ls -d "$GITHUB_WORKSPACE"/mesa-26.3.0
 
+      - name: Apply crux patches
+        working-directory: ${{ github.workspace }}/mesa-26.3.0
+        run: |
+          # 0001: freedreno BO quarantine (crux)
+          # 0002: a640 errata128 WFI workaround (crux)
+          patch -p1 --forward < ../patches/0001-freedreno-bo-quarantine.patch
+          patch -p1 --forward < ../patches/0002-a640-errata128-wfi.patch
+
       - name: Configure Mesa
         working-directory: ${{ github.workspace }}/mesa-26.3.0
         env:

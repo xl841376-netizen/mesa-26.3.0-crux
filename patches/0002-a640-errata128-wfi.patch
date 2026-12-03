@@ -1,0 +1,18 @@
+diff --git a/src/gallium/drivers/freedreno/a6xx/fd6_draw.cc b/src/gallium/drivers/freedreno/a6xx/fd6_draw.cc
+index d9840c0..f9cc93f 100644
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_draw.cc
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_draw.cc
+@@ -401,6 +401,13 @@ draw_vbos(struct fd_context *ctx, const struct pipe_draw_info *info,
+       ctx->stats.fs_regs += ir3_shader_halfregs(emit.fs);
+    }
+ 
++   /* crux: a640 errata 128 —— 顶点着色器读 UBWC 压缩纹理时，硬件要求
++    * 在非 single-primitive 模式下先 WFI，否则 CCU 会拿着过期描述符去读
++    * 未映射地址，产生 "gpu fault ... source=CCU type=TRANSLATION"。
++    * 这里保守地对每次 draw 都插一个 WFI5（先验证能否压掉 fault，再收紧条件）。
++    */
++   OUT_WFI5(ctx->batch->draw);
++
+    fd_cs cs(ctx->batch->draw);
+ 
+    struct CP_DRAW_INDX_OFFSET_0 draw0 = {

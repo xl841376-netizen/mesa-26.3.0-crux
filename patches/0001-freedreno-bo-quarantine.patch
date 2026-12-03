@@ -1,0 +1,149 @@
+--- a/src/freedreno/drm/freedreno_bo.c
++++ b/src/freedreno/drm/freedreno_bo.c
+@@ -6,6 +6,9 @@
+  *    Rob Clark <robclark@freedesktop.org>
+  */
+ 
++#include <stdlib.h>
++#include <time.h>
++
+ #include "util/os_mman.h"
+ 
+ #include "freedreno_drmif.h"
+@@ -359,6 +362,116 @@
+    return false;
+ }
+ 
++static simple_mtx_t q_lock = SIMPLE_MTX_INITIALIZER;
++static struct list_head q_list = { &q_list, &q_list };
++static size_t q_bytes;
++
++static int
++quarantine_secs(void)
++{
++   static int secs = -1;
++
++   if (secs < 0) {
++      const char *s = getenv("FD_SHARED_QUARANTINE_SEC");
++      secs = s ? atoi(s) : 0;
++   }
++
++   return secs;
++}
++
++static size_t
++quarantine_limit(void)
++{
++   static long mb = -1;
++
++   if (mb < 0) {
++      const char *s = getenv("FD_SHARED_QUARANTINE_MB");
++      mb = s ? atol(s) : 96;
++   }
++
++   return (size_t)mb * 1024 * 1024;
++}
++
++static void
++quarantine_purge(int secs_override)
++{
++   struct list_head dead;
++   int secs = secs_override >= 0 ? secs_override : quarantine_secs();
++   time_t now = time(NULL);
++
++   list_inithead(&dead);
++
++   simple_mtx_lock(&q_lock);
++   list_for_each_entry_safe (struct fd_bo, bo, &q_list, q_node) {
++      if (secs > 0 && (now - bo->q_time) < secs)
++         continue;
++      list_delinit(&bo->q_node);
++      q_bytes -= bo->size;
++      list_addtail(&bo->q_node, &dead);
++   }
++   simple_mtx_unlock(&q_lock);
++
++   while (!list_is_empty(&dead)) {
++      struct fd_bo *bo = list_first_entry(&dead, struct fd_bo, q_node);
++
++      list_delinit(&bo->q_node);
++      bo_finalize(bo);
++      dev_flush(bo->dev);
++      fd_alloc_log(bo, FD_ALLOC_ACTIVE, FD_ALLOC_NONE);
++      bo_del(bo);
++   }
++}
++
++static void
++quarantine_evict_to_fit(size_t target)
++{
++   struct fd_bo *victim = NULL;
++
++   for (;;) {
++      simple_mtx_lock(&q_lock);
++      victim = NULL;
++
++      list_for_each_entry (struct fd_bo, bo, &q_list, q_node) {
++         if (!victim || bo->q_time < victim->q_time)
++            victim = bo;
++      }
++
++      if (!victim || q_bytes <= target) {
++         simple_mtx_unlock(&q_lock);
++         return;
++      }
++
++      list_delinit(&victim->q_node);
++      q_bytes -= victim->size;
++      simple_mtx_unlock(&q_lock);
++
++      bo_finalize(victim);
++      dev_flush(victim->dev);
++      fd_alloc_log(victim, FD_ALLOC_ACTIVE, FD_ALLOC_NONE);
++      bo_del(victim);
++   }
++}
++
++/* Returns true if the BO was queued for deferred free instead of destroyed. */
++static bool
++quarantine_enqueue(struct fd_bo *bo)
++{
++   if (quarantine_secs() <= 0 || suballoc_bo(bo))
++      return false;
++
++   quarantine_purge(-1);
++
++   if (q_bytes + bo->size > quarantine_limit())
++      quarantine_evict_to_fit(quarantine_limit() - bo->size);
++
++   bo->q_time = time(NULL);
++   simple_mtx_lock(&q_lock);
++   q_bytes += bo->size;
++   list_addtail(&bo->q_node, &q_list);
++   simple_mtx_unlock(&q_lock);
++   return true;
++}
++
+ void
+ fd_bo_del(struct fd_bo *bo)
+ {
+@@ -368,6 +481,9 @@
+    if (try_recycle(bo))
+       return;
+ 
++   if (quarantine_enqueue(bo))
++      return;
++
+    struct fd_device *dev = bo->dev;
+ 
+    bo_finalize(bo);
+@@ -393,6 +509,9 @@
+    for (int i = 0; i < count; i++) {
+       if (!unref(&bos[i]->refcnt) || try_recycle(bos[i])) {
+          bos[i--] = bos[--count];
++      } else if (quarantine_enqueue(bos[i])) {
++         /* queued for deferred free; drop it from this batch */
++         bos[i--] = bos[--count];
+       } else {
+          /* We are going to delete this one, so finalize it first: */
+          bo_finalize(bos[i]);
